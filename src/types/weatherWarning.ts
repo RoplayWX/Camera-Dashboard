@@ -6,6 +6,15 @@ export type WarningCategory =
   | 'TROPICAL_CYCLONE_WARNING'
   | 'EXTREME_WIND_WARNING';
 
+export const ALL_WARNING_CATEGORIES: WarningCategory[] = [
+  'EXTREME_WIND_WARNING',
+  'TORNADO_WARNING',
+  'TROPICAL_CYCLONE_WARNING',
+  'SEVERE_THUNDERSTORM_WARNING',
+  'FLASH_FLOOD_WARNING',
+  'SPECIAL_MARINE_WARNING',
+];
+
 export interface WeatherWarning {
   id: string;
   event: string;
@@ -30,4 +39,11 @@ export interface NearbyCameraMatch {
   camera: import('./camera').CameraData;
   isInside: boolean;
   distanceMiles: number;
+}
+
+export interface WarningsFetchResult {
+  status: 'ok' | 'not_modified' | 'error';
+  warnings: WeatherWarning[] | null;
+  errorMessage?: string;
+  fetchedAt: number;
 }

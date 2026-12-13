@@ -47,8 +47,8 @@ export const SystemLoadingScreen: React.FC<SystemLoadingScreenProps> = ({
 
   // Sync progress with loadedCount when available
   useEffect(() => {
-    if (loadedCount > 1000) {
-      const calculated = Math.min(90, Math.max(40, Math.round((loadedCount / 42000) * 85)));
+    if (loadedCount > 100) {
+      const calculated = Math.min(90, Math.max(40, Math.round((loadedCount / 5000) * 85)));
       setProgress((p) => Math.max(p, calculated));
     }
   }, [loadedCount]);
@@ -60,15 +60,18 @@ export const SystemLoadingScreen: React.FC<SystemLoadingScreenProps> = ({
       setStatusText('All surveillance feeds synchronized • System ready');
       setCurrentStep(5);
 
+      let completeTimer: ReturnType<typeof setTimeout> | null = null;
       const dismissTimer = setTimeout(() => {
         setIsDismissing(true);
-        const completeTimer = setTimeout(() => {
+        completeTimer = setTimeout(() => {
           onComplete();
         }, 500);
-        return () => clearTimeout(completeTimer);
       }, 650);
 
-      return () => clearTimeout(dismissTimer);
+      return () => {
+        clearTimeout(dismissTimer);
+        if (completeTimer) clearTimeout(completeTimer);
+      };
     }
   }, [isReady, isDismissing, onComplete]);
 

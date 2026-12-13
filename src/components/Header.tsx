@@ -92,7 +92,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                 CAMERA <span className="text-blue-500">DASHBOARD</span>
               </span>
               <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-500/40 text-[9px] font-bold text-blue-300 font-mono tracking-wider">
-                V1.6
+                V1.7
               </span>
             </div>
             <div className="hidden sm:flex items-center gap-2 font-mono text-[10px]">
@@ -148,7 +148,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               ? 'bg-white text-black border-white shadow-[0_0_12px_rgba(255,255,255,0.2)]'
               : 'bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white'
           }`}
-          title={autoPatrol ? 'Disable Auto-Patrol' : 'Enable Auto-Patrol (15s rotation)'}
+          title={autoPatrol ? 'Disable Auto-Patrol (Space / P)' : 'Enable Auto-Patrol (Space / P)'}
         >
           {autoPatrol ? (
             <Pause className="w-3 h-3 text-black animate-pulse" />

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { CameraData, CapturedSnapshot, getSourceBadgeStyle } from '../types/camera';
+import React, { useState, useRef, useEffect } from 'react';
+import { CameraData, CapturedSnapshot, getCameraRole, getSourceBadgeStyle, getSourceDisplayName } from '../types/camera';
 import { HlsPlayer } from './HlsPlayer';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -45,12 +45,29 @@ export const FocusView: React.FC<FocusViewProps> = React.memo(({
   const [showMetadata, setShowMetadata] = useState<boolean>(false);
   const [ambientColor, setAmbientColor] = useState<string>('59, 130, 246');
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
+  const streamCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const coordsCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setStreamCopied(false);
+    setCoordsCopied(false);
+    if (streamCopyTimerRef.current) clearTimeout(streamCopyTimerRef.current);
+    if (coordsCopyTimerRef.current) clearTimeout(coordsCopyTimerRef.current);
+  }, [camera.id]);
+
+  useEffect(() => {
+    return () => {
+      if (streamCopyTimerRef.current) clearTimeout(streamCopyTimerRef.current);
+      if (coordsCopyTimerRef.current) clearTimeout(coordsCopyTimerRef.current);
+    };
+  }, []);
 
   const handleCopyUrl = () => {
     if (camera.streamUrl) {
-      navigator.clipboard.writeText(camera.streamUrl);
+      navigator.clipboard?.writeText(camera.streamUrl).catch(() => {});
       setStreamCopied(true);
-      setTimeout(() => setStreamCopied(false), 2000);
+      if (streamCopyTimerRef.current) clearTimeout(streamCopyTimerRef.current);
+      streamCopyTimerRef.current = setTimeout(() => setStreamCopied(false), 2000);
     }
   };
 
@@ -130,7 +147,7 @@ export const FocusView: React.FC<FocusViewProps> = React.memo(({
             whileTap={{ scale: 0.92 }}
             onClick={onPrevCamera}
             className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 transition-all cursor-pointer"
-            title="Previous Camera"
+            title="Previous Camera (Left Arrow)"
           >
             <ChevronLeft className="w-4 h-4" />
           </motion.button>
@@ -139,7 +156,7 @@ export const FocusView: React.FC<FocusViewProps> = React.memo(({
             whileTap={{ scale: 0.92 }}
             onClick={onNextCamera}
             className="p-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 transition-all cursor-pointer"
-            title="Next Camera"
+            title="Next Camera (Right Arrow)"
           >
             <ChevronRight className="w-4 h-4" />
           </motion.button>
@@ -177,9 +194,12 @@ export const FocusView: React.FC<FocusViewProps> = React.memo(({
               <span>•</span>
               <button
                 onClick={() => {
-                  navigator.clipboard.writeText(`${camera.coordinates[1].toFixed(4)}, ${camera.coordinates[0].toFixed(4)}`);
+                  navigator.clipboard
+                    ?.writeText(`${camera.coordinates[1].toFixed(4)}, ${camera.coordinates[0].toFixed(4)}`)
+                    .catch(() => {});
                   setCoordsCopied(true);
-                  setTimeout(() => setCoordsCopied(false), 2000);
+                  if (coordsCopyTimerRef.current) clearTimeout(coordsCopyTimerRef.current);
+                  coordsCopyTimerRef.current = setTimeout(() => setCoordsCopied(false), 2000);
                 }}
                 className="text-neutral-300 hover:text-white hover:underline cursor-pointer flex items-center gap-1 font-mono text-[10px]"
               >
@@ -293,18 +313,14 @@ export const FocusView: React.FC<FocusViewProps> = React.memo(({
                   <span className="font-bold text-white flex items-center gap-1.5">
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
-                        camera.source === 'RADAR_OMEGA'
+                        getCameraRole(camera) === 'TOWER'
                           ? 'bg-emerald-400 shadow-[0_0_6px_#10b981]'
-                          : camera.source === 'WEATHER_WISE'
+                          : getCameraRole(camera) === 'CHASER'
                           ? 'bg-blue-400 shadow-[0_0_6px_#3b82f6]'
                           : 'bg-amber-400 shadow-[0_0_6px_#f59e0b]'
                       }`}
                     />
-                    {camera.source === 'RADAR_OMEGA'
-                      ? 'Radar Omega'
-                      : camera.source === 'WEATHER_WISE'
-                      ? 'Weather Wise'
-                      : 'Traffic DOT'}{' '}
+                    {getSourceDisplayName(camera)}{' '}
                     <span className="text-neutral-500 text-[10px] font-mono">({camera.source})</span>
                   </span>
                 </div>

@@ -22,7 +22,7 @@ import {
   Radio,
   WifiOff,
 } from 'lucide-react';
-import { CameraData, CapturedSnapshot, PTZState, getSourceDisplayName, getSourceBadgeStyle } from '../types/camera';
+import { CameraData, CapturedSnapshot, PTZState, getCameraRole, getSourceDisplayName, getSourceBadgeStyle, isSnapshotUrl } from '../types/camera';
 
 interface HlsPlayerProps {
   camera: CameraData;
@@ -41,9 +41,10 @@ interface HlsPlayerProps {
 
 // Compute atmospheric ambient backlight derived from stream coordinates and solar position
 const getAtmosphericDefault = (camera: CameraData): string => {
-  if (camera.source === 'RADAR_OMEGA') return '16, 185, 129';
+  const role = getCameraRole(camera);
+  if (role === 'TOWER') return '16, 185, 129';
+  if (role === 'CHASER') return '59, 130, 246';
 
-  if (camera.source === 'WEATHER_WISE') return '59, 130, 246';
   const [lng] = camera.coordinates || [-96, 39];
   const now = new Date();
   const utcHours = now.getUTCHours() + now.getUTCMinutes() / 60;
@@ -77,17 +78,10 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const imageRef = useRef<HTMLImageElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const [imageTimestamp, setImageTimestamp] = useState<number>(() => Date.now());
+  const [useSnapshotFallback, setUseSnapshotFallback] = useState<boolean>(false);
+  const effectiveStreamUrl = useSnapshotFallback && camera.fallbackSnapshotUrl ? camera.fallbackSnapshotUrl : camera.streamUrl;
 
-  const isImageStream = Boolean(
-    camera.streamUrl &&
-      (camera.streamUrl.endsWith('.jpg') ||
-        camera.streamUrl.endsWith('.jpeg') ||
-        camera.streamUrl.endsWith('.png') ||
-        camera.streamUrl.includes('.jpg') ||
-        camera.streamUrl.includes('.jpeg') ||
-        camera.streamUrl.includes('.png'))
-  );
+  const isImageStream = isSnapshotUrl(effectiveStreamUrl);
 
   // Stream state
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
@@ -99,15 +93,76 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [resolution, setResolution] = useState<string>('Detecting...');
   const [liveLatency, setLiveLatency] = useState<string>('0.8s');
+  const [activeImageUrl, setActiveImageUrl] = useState<string>('');
+  const consecutiveImgErrorsRef = useRef<number>(0);
 
-  // Auto-refresh interval for live traffic snapshot feeds (every 3.5 seconds)
+  // Reset fallback when camera changes
   useEffect(() => {
-    if (!isImageStream || hasError) return;
-    const interval = setInterval(() => {
-      setImageTimestamp(Date.now());
-    }, 3500);
-    return () => clearInterval(interval);
-  }, [isImageStream, hasError]);
+    setUseSnapshotFallback(false);
+    consecutiveImgErrorsRef.current = 0;
+  }, [camera.id, camera.streamUrl]);
+
+  // Keep muted state synchronized with parent Multi-View Matrix solo-audio control
+  useEffect(() => {
+    setIsMuted(muted);
+    if (videoRef.current) {
+      videoRef.current.muted = muted;
+    }
+  }, [muted]);
+
+  // Flicker-free preloading auto-refresh for snapshot feeds (pauses when tab hidden)
+  useEffect(() => {
+    if (!isImageStream || !effectiveStreamUrl) return;
+    let isCancelled = false;
+
+    const buildTimestampedUrl = () =>
+      `${effectiveStreamUrl}${effectiveStreamUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+
+    const initialUrl = buildTimestampedUrl();
+    setActiveImageUrl(initialUrl);
+    consecutiveImgErrorsRef.current = 0;
+
+    const preloadNextFrame = () => {
+      if (isCancelled || document.visibilityState === 'hidden') return;
+      const nextUrl = buildTimestampedUrl();
+      const preloader = new Image();
+      preloader.onload = () => {
+        if (isCancelled) return;
+        consecutiveImgErrorsRef.current = 0;
+        setActiveImageUrl(nextUrl);
+        setIsLoading(false);
+        setHasError(false);
+        if (preloader.naturalWidth && preloader.naturalHeight) {
+          setResolution(`${preloader.naturalWidth}x${preloader.naturalHeight}`);
+        }
+        setLiveLatency(useSnapshotFallback ? 'SNAPSHOT FALLBACK' : 'LIVE SNAPSHOT (3s)');
+      };
+      preloader.onerror = () => {
+        if (isCancelled) return;
+        consecutiveImgErrorsRef.current += 1;
+        if (consecutiveImgErrorsRef.current >= 3) {
+          setHasError(true);
+          setErrorMessage('Feed currently unavailable (404/Network)');
+          setIsLoading(false);
+        }
+      };
+      preloader.src = nextUrl;
+    };
+
+    const interval = setInterval(preloadNextFrame, 3500);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        preloadNextFrame();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      isCancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isImageStream, effectiveStreamUrl, useSnapshotFallback]);
 
   // HUD & PTZ visual states
   const [showHud, setShowHud] = useState<boolean>(true);
@@ -168,7 +223,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
 
   // Initialize HLS player or Live Snapshot Image Feed
   const setupStream = useCallback(() => {
-    if (!camera.streamUrl) {
+    if (!effectiveStreamUrl) {
       setIsLoading(false);
       setHasError(true);
       setErrorMessage('No stream URL available');
@@ -186,8 +241,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
 
     // Direct Image Feeds (e.g. Florida DOT CCTV live refreshing feeds)
     if (isImageStream) {
-      setImageTimestamp(Date.now());
-      setLiveLatency('LIVE (3s)');
+      setLiveLatency(useSnapshotFallback ? 'SNAPSHOT FALLBACK' : 'LIVE (3s)');
       return;
     }
 
@@ -220,11 +274,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       hlsRef.current = hls;
 
       hls.attachMedia(video);
-      let streamUrl = camera.streamUrl;
-      const isHazCam =
-        camera.source === 'HAZCAMS' ||
-        camera.source === 'HazCams' ||
-        (camera.streamUrl && camera.streamUrl.includes('hazcams.com'));
+      let streamUrl = effectiveStreamUrl;
       hls.loadSource(streamUrl);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
@@ -292,6 +342,12 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               }
 
               if ((code && code >= 400 && code < 500) || networkRetries > 4) {
+                if (camera.fallbackSnapshotUrl && !useSnapshotFallback) {
+                  hls.destroy();
+                  hlsRef.current = null;
+                  setUseSnapshotFallback(true);
+                  return;
+                }
                 setHasError(true);
                 setErrorMessage(code ? `Station offline or not found (HTTP ${code})` : 'Feed refused connection / offline');
                 setIsLoading(false);
@@ -312,6 +368,12 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               }
               break;
             default:
+              if (camera.fallbackSnapshotUrl && !useSnapshotFallback) {
+                hls.destroy();
+                hlsRef.current = null;
+                setUseSnapshotFallback(true);
+                return;
+              }
               setHasError(true);
               setErrorMessage('Signal lost or feed offline');
               setIsLoading(false);
@@ -326,24 +388,36 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         }
       });
     } else if (canPlayNative) {
-      video.src = camera.streamUrl;
-      video.addEventListener('loadedmetadata', () => {
-        setIsLoading(false);
-        setResolution(`${video.videoWidth}x${video.videoHeight}`);
-        if (autoPlay) video.play().catch(() => {});
-        jumpToLiveEdge();
-      });
-      video.addEventListener('error', () => {
-        setHasError(true);
-        setErrorMessage('Native video playback failed');
-        setIsLoading(false);
-      });
+      video.src = effectiveStreamUrl;
+      video.addEventListener(
+        'loadedmetadata',
+        () => {
+          setIsLoading(false);
+          setResolution(`${video.videoWidth}x${video.videoHeight}`);
+          if (autoPlay) video.play().catch(() => {});
+          jumpToLiveEdge();
+        },
+        { once: true }
+      );
+      video.addEventListener(
+        'error',
+        () => {
+          if (camera.fallbackSnapshotUrl && !useSnapshotFallback) {
+            setUseSnapshotFallback(true);
+            return;
+          }
+          setHasError(true);
+          setErrorMessage('Native video playback failed');
+          setIsLoading(false);
+        },
+        { once: true }
+      );
     } else {
       setHasError(true);
       setErrorMessage('HLS playback is not supported on this browser');
       setIsLoading(false);
     }
-  }, [camera.streamUrl, camera.id, autoPlay, jumpToLiveEdge, isImageStream]);
+  }, [effectiveStreamUrl, camera.streamUrl, camera.fallbackSnapshotUrl, camera.id, autoPlay, jumpToLiveEdge, isImageStream, useSnapshotFallback, compact]);
 
   useEffect(() => {
     setupStream();
@@ -603,7 +677,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       const badgeFont = `600 ${badgeFontSize}px "Plus Jakarta Sans", sans-serif`;
       const subFont = `500 ${subFontSize}px "JetBrains Mono", monospace`;
 
-      const sourceName = getSourceDisplayName(camera.source).toUpperCase();
+      const sourceName = getSourceDisplayName(camera).toUpperCase();
       const cameraTitle = (camera.cleanName || camera.name || 'CAMERA').trim();
       const nowUtc = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
@@ -726,15 +800,16 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       const badgeX = textX + titleWidth + titleToBadgeGap;
       const badgeY = row1CenterY - badgeHeight / 2;
 
+      const role = getCameraRole(camera);
       let badgeFill = 'rgba(245, 158, 11, 0.3)';
       let badgeStroke = 'rgba(245, 158, 11, 0.75)';
       let badgeTextFill = '#fef3c7';
 
-      if (camera.source === 'RADAR_OMEGA') {
+      if (role === 'TOWER') {
         badgeFill = 'rgba(16, 185, 129, 0.3)';
         badgeStroke = 'rgba(16, 185, 129, 0.75)';
         badgeTextFill = '#d1fae5';
-      } else if (camera.source === 'WEATHER_WISE') {
+      } else if (role === 'CHASER') {
         badgeFill = 'rgba(59, 130, 246, 0.3)';
         badgeStroke = 'rgba(59, 130, 246, 0.75)';
         badgeTextFill = '#dbeafe';
@@ -828,12 +903,24 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     }
   };
 
+  const captureSnapshotRef = useRef(captureSnapshot);
+  captureSnapshotRef.current = captureSnapshot;
+
+  useEffect(() => {
+    if (compact) return;
+    const onCaptureShortcut = () => {
+      captureSnapshotRef.current();
+    };
+    window.addEventListener('camera-dashboard:capture-snapshot', onCaptureShortcut);
+    return () => window.removeEventListener('camera-dashboard:capture-snapshot', onCaptureShortcut);
+  }, [compact]);
+
   const getFilterStyle = () => {
-    let base = `brightness(${ptz.brightness}%) contrast(${ptz.contrast}%)`;
-    if ((ptz.nightVision as any) === 'mono') {
+    const base = `brightness(${ptz.brightness}%) contrast(${ptz.contrast}%)`;
+    if (ptz.nightVision === 'mono') {
       return `${base} grayscale(100%) brightness(1.2) contrast(1.4)`;
     }
-    if ((ptz.nightVision as any) === 'blue') {
+    if (ptz.nightVision === 'blue') {
       return `${base} sepia(100%) hue-rotate(185deg) saturate(320%)`;
     }
     if (ptz.nightVision === 'flir') {
@@ -883,20 +970,24 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           {isImageStream ? (
           <img
             ref={imageRef}
-            src={`${camera.streamUrl}${camera.streamUrl.includes('?') ? '&' : '?'}t=${imageTimestamp}`}
+            src={activeImageUrl || undefined}
             alt={camera.cleanName}
             onLoad={(e) => {
+              consecutiveImgErrorsRef.current = 0;
               setIsLoading(false);
               const img = e.currentTarget;
               if (img.naturalWidth && img.naturalHeight) {
                 setResolution(`${img.naturalWidth}x${img.naturalHeight}`);
               }
-              setLiveLatency('LIVE SNAPSHOT (3s)');
+              setLiveLatency(useSnapshotFallback ? 'SNAPSHOT FALLBACK' : 'LIVE SNAPSHOT (3s)');
             }}
             onError={() => {
-              setHasError(true);
-              setErrorMessage('Feed currently unavailable (404/Network)');
-              setIsLoading(false);
+              consecutiveImgErrorsRef.current += 1;
+              if (consecutiveImgErrorsRef.current >= 2 || isLoading) {
+                setHasError(true);
+                setErrorMessage('Feed currently unavailable (404/Network)');
+                setIsLoading(false);
+              }
             }}
             className={`w-full h-full transition-transform duration-100 ease-out select-none ${
               ptz.aspectRatio === 'fill' ? 'object-cover' : 'object-contain'
@@ -912,7 +1003,6 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             autoPlay
             playsInline
             muted={isMuted}
-            crossOrigin="anonymous"
             onPlaying={() => {
               setIsLoading(false);
               setIsPlaying(true);
@@ -1046,8 +1136,9 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
 
           <div className="flex items-center gap-2 text-[11px] text-neutral-400">
             {!compact && (
-              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-neutral-900/80 border border-neutral-800 text-neutral-400 text-[10px] font-mono">
-                {camera.coordinates[1].toFixed(3)}°N, {camera.coordinates[0].toFixed(3)}°W
+              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-neutral-900/80 border border-neutral-800 text-neutral-400 text-[10px] font-mono tabular-nums">
+                {Math.abs(camera.coordinates[1]).toFixed(3)}°{camera.coordinates[1] >= 0 ? 'N' : 'S'},{' '}
+                {Math.abs(camera.coordinates[0]).toFixed(3)}°{camera.coordinates[0] < 0 ? 'W' : 'E'}
               </span>
             )}
             <span className="px-2 py-0.5 rounded-md bg-neutral-900/90 border border-neutral-800 text-white font-bold text-[10px] font-mono">
@@ -1108,17 +1199,19 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
                 <span className="text-neutral-400 capitalize">{ptz.nightVision}</span>
               </div>
               <div className="grid grid-cols-4 gap-1">
-                {[
-                  { id: 'off', label: 'Color' },
-                  { id: 'mono', label: 'B&W IR' },
-                  { id: 'blue', label: 'Cobalt' },
-                  { id: 'flir', label: 'FLIR' },
-                ].map((m) => (
+                {(
+                  [
+                    { id: 'off', label: 'Color' },
+                    { id: 'mono', label: 'B&W IR' },
+                    { id: 'blue', label: 'Cobalt' },
+                    { id: 'flir', label: 'FLIR' },
+                  ] as const
+                ).map((m) => (
                   <button
                     key={m.id}
-                    onClick={() => setPtz((p) => ({ ...p, nightVision: m.id as any }))}
+                    onClick={() => setPtz((p) => ({ ...p, nightVision: m.id }))}
                     className={`py-1 text-[10px] rounded-md border text-center font-bold transition-all ${
-                      (ptz.nightVision as string) === m.id
+                      ptz.nightVision === m.id
                         ? 'bg-white text-black border-white shadow-sm'
                         : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-white'
                     }`}
@@ -1261,7 +1354,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               whileTap={{ scale: 0.96 }}
               onClick={captureSnapshot}
               className="px-2.5 py-1 rounded-lg bg-white text-black hover:bg-neutral-200 transition-all cursor-pointer flex items-center gap-1.5 text-xs font-bold shadow-sm"
-              title="Capture Frame Snapshot (.PNG)"
+              title="Capture Frame Snapshot (.PNG) (S)"
             >
               <Camera className="w-3.5 h-3.5 text-black" />
               <span>SNAP</span>

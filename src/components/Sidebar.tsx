@@ -1,14 +1,21 @@
 import React, { useState, useMemo, useDeferredValue, useRef, useEffect, useCallback } from 'react';
-import { CameraData, CameraSourceFilter, isChaser } from '../types/camera';
-import { US_STATES } from '../services/cameraService';
-import { motion, AnimatePresence } from 'motion/react';
+import {
+  CameraData,
+  CameraSourceFilter,
+  StreamFormatFilter,
+  getCameraRole,
+  getSourceDisplayName,
+  isSnapshotUrl,
+} from '../types/camera';
+import { WeatherWarning } from '../types/weatherWarning';
+import { findCameraIdsNearAnyWarning } from '../services/weatherWarningService';
+import { US_STATES, isCentralFloridaCamera } from '../services/cameraService';
+import { motion } from 'motion/react';
 import {
   Search,
   Star,
   Radio,
   CloudLightning,
-  Video,
-  Navigation,
   Shuffle,
   ChevronLeft,
   ChevronRight,
@@ -22,6 +29,7 @@ import {
   GripVertical,
   ArrowDownToLine,
   ArrowLeft,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface CameraListItemProps {
@@ -45,15 +53,8 @@ const CameraListItem: React.FC<CameraListItemProps> = React.memo(({
   const cleanLower = cam.cleanName ? cam.cleanName.toLowerCase().trim() : '';
   const isCityOnlyName = !cam.location || cam.location === 'United States' || cleanLower === cityPart || cleanLower === (cam.location ? cam.location.toLowerCase() : '');
 
-  const sourceText = cam.source === 'RADAR_OMEGA'
-    ? 'Source: RadarOmega'
-    : (cam.source === 'HAZCAMS' || cam.source === 'HazCams')
-    ? 'Source: HazCams'
-    : cam.source === 'WEATHER_WISE'
-    ? 'Source: WeatherWise'
-    : cam.streamUrl.includes('weatherfront') || cam.streamUrl.includes('maxvelocity')
-    ? 'Source: WeatherFront'
-    : 'Source: Traffic DOT';
+  const sourceText = `Source: ${getSourceDisplayName(cam)}`;
+  const role = getCameraRole(cam);
 
   return (
     <motion.div
@@ -85,12 +86,12 @@ const CameraListItem: React.FC<CameraListItemProps> = React.memo(({
             >
               <GripVertical className="w-3 h-3" />
             </div>
-            {isChaser(cam) ? (
+            {role === 'CHASER' ? (
               <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-950/80 border border-blue-600/80 text-blue-300 font-bold uppercase tracking-wider flex items-center gap-1">
                 <CloudLightning className="w-2.5 h-2.5 text-blue-400" />
                 Storm Chaser
               </span>
-            ) : (cam.source === 'RADAR_OMEGA' || cam.source === 'HAZCAMS' || cam.source === 'HazCams') ? (
+            ) : role === 'TOWER' ? (
               <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-600/80 text-emerald-300 font-bold uppercase tracking-wider flex items-center gap-1">
                 <Radio className="w-2.5 h-2.5 text-emerald-400" />
                 Tower Camera
@@ -169,8 +170,17 @@ const CameraListItem: React.FC<CameraListItemProps> = React.memo(({
         <span>
           {cam.coordinates[1].toFixed(2)}°, {cam.coordinates[0].toFixed(2)}°
         </span>
-        <span className="text-neutral-400">
-          LIVE
+        <span className="flex items-center gap-1.5">
+          <span
+            className={`px-1 py-0.2 rounded text-[8px] font-bold border ${
+              isSnapshotUrl(cam.streamUrl)
+                ? 'border-amber-800/70 text-amber-400/90 bg-amber-950/40'
+                : 'border-cyan-800/70 text-cyan-400/90 bg-cyan-950/40'
+            }`}
+          >
+            {isSnapshotUrl(cam.streamUrl) ? 'SNAP' : 'HLS'}
+          </span>
+          <span className="text-neutral-400">LIVE</span>
         </span>
       </div>
     </motion.div>
@@ -194,11 +204,13 @@ interface SidebarProps {
   onGoBack?: () => void;
   promotedCameraId?: string | null;
   onPromoteCamera?: (id: string | null) => void;
+  warnings?: WeatherWarning[];
+  onFilteredCamerasChange?: (filtered: CameraData[]) => void;
 }
 
 const ITEMS_PER_PAGE = 40;
 
-const POPULAR_QUICK_STATES = ['GA', 'FL', 'TX', 'CA', 'CO', 'NY', 'VA', 'SC', 'MO'];
+const POPULAR_QUICK_STATES = ['FL', 'GA', 'TX', 'SC', 'CO', 'CA', 'NY', 'VA', 'MO'];
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   cameras,
@@ -216,10 +228,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onGoBack,
   promotedCameraId,
   onPromoteCamera,
+  warnings = [],
+  onFilteredCamerasChange,
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const deferredQuery = useDeferredValue(searchQuery);
   const [sourceFilter, setSourceFilter] = useState<CameraSourceFilter>('ALL');
+  const [streamFormatFilter, setStreamFormatFilter] = useState<StreamFormatFilter>('ALL');
+  const [nearAlertsOnly, setNearAlertsOnly] = useState<boolean>(false);
   const [internalSelectedState, setInternalSelectedState] = useState<string>('');
   const [page, setPage] = useState<number>(1);
 
@@ -271,28 +287,35 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   }, [stateCounts]);
 
 
-  // Compute counts per source
+  // Compute counts per canonical role
   const sourceCounts = useMemo(() => {
     let ww = 0;
-    let ro = 0; // Tower cameras (RadarOmega + HazCams)
-    let hz = 0;
+    let ro = 0;
     let db = 0;
+    let favs = 0;
     for (const c of cameras) {
-      if (isChaser(c)) ww++;
-      else if (c.source === 'RADAR_OMEGA' || c.source === 'HAZCAMS' || c.source === 'HazCams') ro++;
-      else if (c.source === 'DATABASE') db++;
+      const role = getCameraRole(c);
+      if (role === 'CHASER') ww++;
+      else if (role === 'TOWER') ro++;
+      else db++;
+      if (favoriteIds.has(c.id)) favs++;
     }
     return {
       ww,
       ro,
-      hz,
       db,
       total: cameras.length,
-      favs: favoriteIds.size,
+      favs,
     };
   }, [cameras, favoriteIds]);
 
-  // Compute filtered cameras using deferred query for 60fps typing responsiveness
+  // Cameras within/near active NWS warnings (25-mile radius)
+  const nearWarningIds = useMemo(() => {
+    if (warnings.length === 0 || cameras.length === 0) return new Set<string>();
+    return findCameraIdsNearAnyWarning(warnings, cameras, 25);
+  }, [warnings, cameras]);
+
+  // Compute filtered cameras using precomputed searchText + deferred query for 60fps typing
   const filteredCameras = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
 
@@ -300,18 +323,35 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       if (sourceFilter === 'FAVORITES') {
         if (!favoriteIds.has(cam.id)) return false;
       } else if (sourceFilter === 'RADAR_OMEGA') {
-        if (cam.source !== 'RADAR_OMEGA' && cam.source !== 'HAZCAMS' && cam.source !== 'HazCams') return false;
+        if (getCameraRole(cam) !== 'TOWER') return false;
       } else if (sourceFilter === 'WEATHER_WISE') {
-        if (!isChaser(cam)) return false;
+        if (getCameraRole(cam) !== 'CHASER') return false;
+      } else if (sourceFilter === 'DATABASE') {
+        if (getCameraRole(cam) !== 'TRAFFIC') return false;
       } else if (sourceFilter !== 'ALL') {
         if (cam.source !== sourceFilter) return false;
       }
 
-      if (selectedState && cam.stateCode?.toUpperCase() !== selectedState.toUpperCase()) {
+      if (streamFormatFilter === 'HLS') {
+        if (isSnapshotUrl(cam.streamUrl)) return false;
+      } else if (streamFormatFilter === 'SNAPSHOT') {
+        if (!isSnapshotUrl(cam.streamUrl)) return false;
+      }
+
+      if (nearAlertsOnly && !nearWarningIds.has(cam.id)) {
+        return false;
+      }
+
+      if (selectedState === 'CFL') {
+        if (!isCentralFloridaCamera(cam)) return false;
+      } else if (selectedState && cam.stateCode?.toUpperCase() !== selectedState.toUpperCase()) {
         return false;
       }
 
       if (!q) return true;
+      if (cam.searchText) {
+        return cam.searchText.includes(q);
+      }
       return (
         cam.name.toLowerCase().includes(q) ||
         cam.cleanName.toLowerCase().includes(q) ||
@@ -335,7 +375,21 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     }
 
     return result;
-  }, [cameras, deferredQuery, sourceFilter, selectedState, favoriteIds, promotedCameraId]);
+  }, [
+    cameras,
+    deferredQuery,
+    sourceFilter,
+    streamFormatFilter,
+    nearAlertsOnly,
+    nearWarningIds,
+    selectedState,
+    favoriteIds,
+    promotedCameraId,
+  ]);
+
+  useEffect(() => {
+    onFilteredCamerasChange?.(filteredCameras);
+  }, [filteredCameras, onFilteredCamerasChange]);
 
   const totalPages = Math.max(1, Math.ceil(filteredCameras.length / ITEMS_PER_PAGE));
   const currentPage = Math.min(page, totalPages);
@@ -348,11 +402,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const resetAllFilters = () => {
     setSearchQuery('');
     setSourceFilter('ALL');
+    setStreamFormatFilter('ALL');
+    setNearAlertsOnly(false);
     setSelectedState('');
     setPage(1);
   };
 
-  const hasActiveFilters = searchQuery !== '' || sourceFilter !== 'ALL' || selectedState !== '';
+  const hasActiveFilters =
+    searchQuery !== '' ||
+    sourceFilter !== 'ALL' ||
+    streamFormatFilter !== 'ALL' ||
+    nearAlertsOnly ||
+    selectedState !== '';
 
   if (!isOpen) {
     return (
@@ -576,6 +637,60 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <span className="opacity-75 font-mono">{sourceCounts.favs}</span>
             </motion.button>
           </div>
+
+          {/* Stream Format & Near Active Alerts Quick Filters */}
+          <div className="flex items-center gap-1.5 mt-1.5 text-[10px]">
+            <div className="flex items-center bg-neutral-950 border border-neutral-800 rounded-lg p-0.5 shrink-0">
+              {(['ALL', 'HLS', 'SNAPSHOT'] as StreamFormatFilter[]).map((fmt) => {
+                const isSelected = streamFormatFilter === fmt;
+                return (
+                  <button
+                    key={fmt}
+                    onClick={() => {
+                      setStreamFormatFilter(fmt);
+                      setPage(1);
+                    }}
+                    className={`px-1.5 py-0.5 rounded-md font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-white text-black shadow-sm'
+                        : 'text-neutral-400 hover:text-white'
+                    }`}
+                    title={
+                      fmt === 'ALL'
+                        ? 'Show all stream formats'
+                        : fmt === 'HLS'
+                        ? 'Show live HLS video streams only'
+                        : 'Show snapshot feeds only'
+                    }
+                  >
+                    {fmt === 'ALL' ? 'All' : fmt === 'HLS' ? 'HLS' : 'Snap'}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              onClick={() => {
+                setNearAlertsOnly((v) => !v);
+                setPage(1);
+              }}
+              disabled={warnings.length === 0 && !nearAlertsOnly}
+              className={`flex-1 py-1 px-2 rounded-lg border flex items-center justify-between transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap ${
+                nearAlertsOnly
+                  ? 'bg-red-950/80 border-red-500 text-red-200 font-bold shadow-sm'
+                  : 'bg-neutral-950 border-neutral-800 text-neutral-400 hover:text-white'
+              }`}
+              title="Filter cameras inside or within 25 miles of active NWS warnings"
+            >
+              <span className="flex items-center gap-1 truncate">
+                <AlertTriangle className={`w-2.5 h-2.5 shrink-0 ${nearAlertsOnly ? 'text-red-400' : 'text-amber-400'}`} />
+                <span className="truncate">Near Alerts</span>
+              </span>
+              <span className="font-mono text-[9px] tabular-nums ml-1">
+                {nearWarningIds.size.toLocaleString()}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* SECTION 2: FILTER BY STATE */}
@@ -608,6 +723,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             >
               All States
             </motion.button>
+            <motion.button
+              whileTap={{ scale: 0.94 }}
+              onClick={() => setSelectedState(selectedState === 'CFL' ? '' : 'CFL')}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all cursor-pointer flex items-center gap-0.5 ${
+                selectedState === 'CFL'
+                  ? 'bg-blue-500 text-white border-blue-400 shadow-sm'
+                  : 'bg-blue-950/40 border-blue-800/70 text-blue-300 hover:text-white'
+              }`}
+              title="Central Florida (I-4, Orange, Seminole, Osceola, Brevard, Volusia, Lake, Polk, Tampa Bay)"
+            >
+              <span>Central FL</span>
+            </motion.button>
             {POPULAR_QUICK_STATES.map((code) => {
               const count = stateCounts[code] || 0;
               const isSelected = selectedState.toUpperCase() === code;
@@ -639,6 +766,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             >
               <option value="" className="bg-black text-white">
                 All US States & Territories ({cameras.length.toLocaleString()})
+              </option>
+              <option value="CFL" className="bg-black text-blue-300 font-bold">
+                Central Florida Corridors (CFL)
               </option>
               {availableStates.map((st) => (
                 <option key={st.code} value={st.code} className="bg-black text-white">

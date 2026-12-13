@@ -1,5 +1,14 @@
-import React, { useState } from 'react';
-import { CameraData, CapturedSnapshot, getSourceDisplayName, getSourceBadgeStyle } from '../types/camera';
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  CameraData,
+  CapturedSnapshot,
+  WallPreset,
+  getCameraRole,
+  getSourceDisplayName,
+  getSourceBadgeStyle,
+  isChaser,
+  isSnapshotUrl,
+} from '../types/camera';
 import { HlsPlayer } from './HlsPlayer';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -13,8 +22,13 @@ import {
   ArrowDownToLine,
   GripVertical,
   Check,
-  Radio,
+  Bookmark,
+  Save,
+  Trash2,
+  ChevronDown,
 } from 'lucide-react';
+
+const WALL_PRESETS_STORAGE_KEY = 'camera_dashboard_wall_presets_v1';
 
 interface MultiViewMatrixProps {
   layout: 'grid-2x2' | 'grid-3x3';
@@ -43,9 +57,103 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
   const [dropSuccessIndex, setDropSuccessIndex] = useState<number | null>(null);
   const [draggedSlotSource, setDraggedSlotSource] = useState<number | null>(null);
 
+  // Wall Presets State
+  const [showPresetsMenu, setShowPresetsMenu] = useState<boolean>(false);
+  const [newPresetName, setNewPresetName] = useState<string>('');
+  const [presets, setPresets] = useState<WallPreset[]>(() => {
+    try {
+      const raw = localStorage.getItem(WALL_PRESETS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+  const presetsMenuRef = useRef<HTMLDivElement | null>(null);
+  const dropTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (dropTimerRef.current) clearTimeout(dropTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (presetsMenuRef.current && !presetsMenuRef.current.contains(e.target as Node)) {
+        setShowPresetsMenu(false);
+      }
+    };
+    if (showPresetsMenu) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showPresetsMenu]);
+
+  const persistPresets = (next: WallPreset[]) => {
+    setPresets(next);
+    try {
+      localStorage.setItem(WALL_PRESETS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
   const slots: (CameraData | null)[] = Array.from({ length: slotCount }).map((_, i) => {
     return activeCameras[i] !== undefined ? activeCameras[i] : null;
   });
+
+  const handleSaveCurrentPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newPresetName.trim();
+    if (!trimmed) return;
+    const preset: WallPreset = {
+      id: `preset_${Date.now()}`,
+      name: trimmed,
+      layout,
+      cameraIds: slots.map((c) => c?.id ?? null),
+      createdAt: Date.now(),
+    };
+    persistPresets([preset, ...presets]);
+    setNewPresetName('');
+  };
+
+  const handleLoadSavedPreset = (preset: WallPreset) => {
+    const camById = new Map(allCameras.map((c) => [c.id, c]));
+    for (let i = 0; i < slotCount; i++) {
+      const id = preset.cameraIds[i];
+      onUpdateSlot(i, id ? camById.get(id) ?? null : null);
+    }
+    setShowPresetsMenu(false);
+  };
+
+  const handleDeletePreset = (id: string) => {
+    persistPresets(presets.filter((p) => p.id !== id));
+  };
+
+  const handleApplyQuickPreset = (kind: 'CHASERS' | 'TOWERS' | 'HLS' | 'TRAFFIC') => {
+    let pool: CameraData[] = [];
+    if (kind === 'CHASERS') {
+      pool = allCameras.filter((c) => isChaser(c));
+    } else if (kind === 'TOWERS') {
+      pool = allCameras.filter((c) => getCameraRole(c) === 'TOWER');
+    } else if (kind === 'HLS') {
+      pool = allCameras.filter((c) => !isSnapshotUrl(c.streamUrl));
+    } else {
+      pool = allCameras.filter((c) => getCameraRole(c) === 'TRAFFIC');
+    }
+    if (pool.length === 0) pool = allCameras;
+
+    // Shuffle sample cleanly up to slotCount
+    const shuffled = [...pool].sort(() => Math.random() - 0.5).slice(0, slotCount);
+    for (let i = 0; i < slotCount; i++) {
+      onUpdateSlot(i, shuffled[i] ?? null);
+    }
+    setShowPresetsMenu(false);
+  };
 
   const handleRandomizeSlot = (slotIdx: number) => {
     if (allCameras.length === 0) return;
@@ -62,6 +170,7 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
   };
 
   const handleClearAll = () => {
+    setActiveAudioSlot(null);
     for (let i = 0; i < slotCount; i++) {
       onUpdateSlot(i, null);
     }
@@ -99,7 +208,8 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
           onUpdateSlot(targetIdx, srcCam);
           onUpdateSlot(srcIdx, targetCam ?? null);
           setDropSuccessIndex(targetIdx);
-          setTimeout(() => setDropSuccessIndex(null), 1400);
+          if (dropTimerRef.current) clearTimeout(dropTimerRef.current);
+          dropTimerRef.current = setTimeout(() => setDropSuccessIndex(null), 1400);
         }
       }
     } else if (camJson) {
@@ -108,7 +218,8 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
         const droppedCam = JSON.parse(camJson) as CameraData;
         onUpdateSlot(targetIdx, droppedCam);
         setDropSuccessIndex(targetIdx);
-        setTimeout(() => setDropSuccessIndex(null), 1400);
+        if (dropTimerRef.current) clearTimeout(dropTimerRef.current);
+        dropTimerRef.current = setTimeout(() => setDropSuccessIndex(null), 1400);
       } catch (err) {
         console.error('Failed to parse dropped camera payload', err);
       }
@@ -116,14 +227,17 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
   };
 
   const filteredForReplace = searchQuery.trim()
-    ? allCameras
-        .filter(
-          (c) =>
-            c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            c.location.toLowerCase().includes(searchQuery.toLowerCase())
-        )
-        .slice(0, 15)
-    : allCameras.slice(0, 15);
+    ? (() => {
+        const q = searchQuery.trim().toLowerCase();
+        return allCameras
+          .filter((c) =>
+            c.searchText
+              ? c.searchText.includes(q)
+              : c.name.toLowerCase().includes(q) || c.location.toLowerCase().includes(q)
+          )
+          .slice(0, 20);
+      })()
+    : allCameras.slice(0, 20);
 
   return (
     <div className="relative w-full h-full flex flex-col gap-2 p-2 bg-[#000000]">
@@ -144,7 +258,132 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 relative" ref={presetsMenuRef}>
+          <motion.button
+            whileHover={{ scale: 1.04 }}
+            whileTap={{ scale: 0.96 }}
+            onClick={() => setShowPresetsMenu((v) => !v)}
+            className={`px-2.5 py-1 rounded-lg border transition-all flex items-center gap-1.5 cursor-pointer text-xs font-semibold whitespace-nowrap ${
+              showPresetsMenu
+                ? 'bg-blue-950/80 border-blue-500 text-blue-200'
+                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
+            }`}
+            title="Save or load wall presets"
+          >
+            <Bookmark className="w-3.5 h-3.5 text-blue-400" />
+            <span>Presets</span>
+            {presets.length > 0 && (
+              <span className="px-1 rounded bg-neutral-800 text-[10px] font-mono text-neutral-300">
+                {presets.length}
+              </span>
+            )}
+            <ChevronDown className="w-3 h-3 opacity-70" />
+          </motion.button>
+
+          <AnimatePresence>
+            {showPresetsMenu && (
+              <motion.div
+                initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                transition={{ duration: 0.15 }}
+                className="absolute right-0 top-full mt-2 w-72 rounded-xl bg-neutral-950/95 border border-neutral-800 shadow-2xl backdrop-blur-md z-50 p-3 flex flex-col gap-3"
+              >
+                {/* Save Current Wall Form */}
+                <form onSubmit={handleSaveCurrentPreset} className="flex flex-col gap-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">
+                    Save Current Wall
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={newPresetName}
+                      onChange={(e) => setNewPresetName(e.target.value)}
+                      placeholder="Preset name..."
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-black border border-neutral-800 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!newPresetName.trim()}
+                      className="px-2.5 py-1.5 rounded-lg bg-white text-black hover:bg-neutral-200 disabled:opacity-40 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Save className="w-3 h-3" />
+                      Save
+                    </button>
+                  </div>
+                </form>
+
+                {/* Built-in Quick Wall Mixes */}
+                <div className="flex flex-col gap-1.5 border-t border-neutral-800 pt-2.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">
+                    Quick Wall Mixes
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      onClick={() => handleApplyQuickPreset('CHASERS')}
+                      className="px-2 py-1.5 rounded-lg bg-blue-950/50 hover:bg-blue-900/70 border border-blue-800/60 text-blue-200 text-[11px] font-semibold text-left cursor-pointer"
+                    >
+                      Storm Chasers
+                    </button>
+                    <button
+                      onClick={() => handleApplyQuickPreset('TOWERS')}
+                      className="px-2 py-1.5 rounded-lg bg-emerald-950/50 hover:bg-emerald-900/70 border border-emerald-800/60 text-emerald-200 text-[11px] font-semibold text-left cursor-pointer"
+                    >
+                      Tower Cameras
+                    </button>
+                    <button
+                      onClick={() => handleApplyQuickPreset('HLS')}
+                      className="px-2 py-1.5 rounded-lg bg-cyan-950/50 hover:bg-cyan-900/70 border border-cyan-800/60 text-cyan-200 text-[11px] font-semibold text-left cursor-pointer"
+                    >
+                      Live HLS Feeds
+                    </button>
+                    <button
+                      onClick={() => handleApplyQuickPreset('TRAFFIC')}
+                      className="px-2 py-1.5 rounded-lg bg-amber-950/50 hover:bg-amber-900/70 border border-amber-800/60 text-amber-200 text-[11px] font-semibold text-left cursor-pointer"
+                    >
+                      DOT Traffic Mix
+                    </button>
+                  </div>
+                </div>
+
+                {/* Custom Saved Presets */}
+                {presets.length > 0 && (
+                  <div className="flex flex-col gap-1 border-t border-neutral-800 pt-2.5 max-h-44 overflow-y-auto">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 mb-0.5">
+                      Saved Presets
+                    </span>
+                    {presets.map((preset) => (
+                      <div
+                        key={preset.id}
+                        className="flex items-center justify-between gap-1.5 p-1.5 rounded-lg bg-neutral-900/80 border border-neutral-800 hover:border-neutral-700"
+                      >
+                        <button
+                          onClick={() => handleLoadSavedPreset(preset)}
+                          className="flex-1 text-left min-w-0 cursor-pointer"
+                          title={`Load ${preset.name}`}
+                        >
+                          <div className="text-xs font-semibold text-white truncate hover:text-blue-300">
+                            {preset.name}
+                          </div>
+                          <div className="text-[9px] text-neutral-500 font-mono">
+                            {preset.cameraIds.filter(Boolean).length} feeds • {preset.layout === 'grid-2x2' ? '2x2' : '3x3'}
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => handleDeletePreset(preset.id)}
+                          className="p-1 rounded text-neutral-500 hover:text-red-400 hover:bg-neutral-800 cursor-pointer shrink-0"
+                          title="Delete Preset"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <motion.button
             whileHover={{ scale: 1.04 }}
             whileTap={{ scale: 0.96 }}
@@ -338,6 +577,7 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
                     whileTap={{ scale: 0.9 }}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (activeAudioSlot === idx) setActiveAudioSlot(null);
                       onUpdateSlot(idx, null);
                     }}
                     className="p-1 rounded-md bg-black/90 border border-neutral-800 text-neutral-400 hover:text-red-400 hover:border-red-700/80 hover:bg-red-950/60 transition-all cursor-pointer shadow-sm"
@@ -417,17 +657,22 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
               {/* Bottom strip */}
               <div className="absolute bottom-0 inset-x-0 z-20 flex items-center justify-between px-2.5 py-1 bg-gradient-to-t from-black via-black/80 to-transparent text-[10px] text-neutral-400">
                 <span className="truncate max-w-[180px]">{camera.location}</span>
-                <span
-                  className={`uppercase font-bold text-[9px] tracking-wider px-1.5 py-0.5 rounded border ${
-                    camera.source === 'RADAR_OMEGA'
-                      ? 'bg-emerald-950/80 border-emerald-600/80 text-emerald-300'
-                      : camera.source === 'WEATHER_WISE'
-                      ? 'bg-blue-950/80 border-blue-600/80 text-blue-300'
-                      : 'bg-amber-950/80 border-amber-600/80 text-amber-300'
-                  }`}
-                >
-                  {getSourceDisplayName(camera.source)}
-                </span>
+                {(() => {
+                  const role = getCameraRole(camera);
+                  return (
+                    <span
+                      className={`uppercase font-bold text-[9px] tracking-wider px-1.5 py-0.5 rounded border ${
+                        role === 'TOWER'
+                          ? 'bg-emerald-950/80 border-emerald-600/80 text-emerald-300'
+                          : role === 'CHASER'
+                          ? 'bg-blue-950/80 border-blue-600/80 text-blue-300'
+                          : 'bg-amber-950/80 border-amber-600/80 text-amber-300'
+                      }`}
+                    >
+                      {getSourceDisplayName(camera)}
+                    </span>
+                  );
+                })()}
               </div>
             </motion.div>
           );
@@ -476,7 +721,7 @@ export const MultiViewMatrix: React.FC<MultiViewMatrixProps> = React.memo(({
                   <Search className="absolute left-3 top-2.5 w-3.5 h-3.5 text-neutral-500" />
                   <input
                     type="text"
-                    placeholder="Search 42,000+ camera locations..."
+                    placeholder="Search live chasers, FL511, towers, or highway..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-black border border-neutral-800 rounded-lg text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-neutral-500"

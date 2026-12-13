@@ -1,67 +1,90 @@
 import { CameraData } from '../types/camera';
-import { WeatherWarning, WarningCategory, NearbyCameraMatch } from '../types/weatherWarning';
+import { WeatherWarning, WarningCategory, NearbyCameraMatch, WarningsFetchResult } from '../types/weatherWarning';
 
-const NWS_ALERTS_ENDPOINT = 'https://api.weather.gov/alerts/active?status=actual&message_type=alert';
+const NWS_ALERTS_ENDPOINT = 'https://api.weather.gov/alerts/active?status=actual';
 const NWS_COUNT_ENDPOINT = 'https://api.weather.gov/alerts/active/count';
 
-// Color definitions adhering to NWS meteorological color standards
+// Color definitions adhering to NWS meteorological color standards (https://www.weather.gov/help-map)
 export const WARNING_STYLES: Record<WarningCategory, {
   color: string;
   fillColor: string;
   label: string;
+  shortLabel: string;
   badgeBg: string;
   badgeText: string;
   badgeBorder: string;
 }> = {
+  EXTREME_WIND_WARNING: {
+    color: '#d946ef',
+    fillColor: '#d946ef',
+    label: 'Extreme Wind Warning',
+    shortLabel: 'EWW',
+    badgeBg: 'bg-fuchsia-950/90',
+    badgeText: 'text-fuchsia-300',
+    badgeBorder: 'border-fuchsia-500',
+  },
   TORNADO_WARNING: {
     color: '#ef4444',
     fillColor: '#ef4444',
     label: 'Tornado Warning',
+    shortLabel: 'TOR',
     badgeBg: 'bg-red-950/90',
-    badgeText: 'text-red-400',
-    badgeBorder: 'border-red-600',
+    badgeText: 'text-red-300',
+    badgeBorder: 'border-red-500',
+  },
+  TROPICAL_CYCLONE_WARNING: {
+    color: '#dc143c',
+    fillColor: '#dc143c',
+    label: 'Tropical Cyclone',
+    shortLabel: 'TROP',
+    badgeBg: 'bg-pink-950/90',
+    badgeText: 'text-pink-300',
+    badgeBorder: 'border-pink-500',
   },
   SEVERE_THUNDERSTORM_WARNING: {
-    color: '#f59e0b',
-    fillColor: '#f59e0b',
+    color: '#f97316',
+    fillColor: '#f97316',
     label: 'Severe Thunderstorm Warning',
-    badgeBg: 'bg-amber-950/90',
-    badgeText: 'text-amber-400',
-    badgeBorder: 'border-amber-600',
+    shortLabel: 'SVR',
+    badgeBg: 'bg-orange-950/90',
+    badgeText: 'text-orange-300',
+    badgeBorder: 'border-orange-500',
   },
   FLASH_FLOOD_WARNING: {
     color: '#10b981',
     fillColor: '#10b981',
     label: 'Flash Flood Warning',
+    shortLabel: 'FFW',
     badgeBg: 'bg-emerald-950/90',
-    badgeText: 'text-emerald-400',
-    badgeBorder: 'border-emerald-600',
+    badgeText: 'text-emerald-300',
+    badgeBorder: 'border-emerald-500',
   },
   SPECIAL_MARINE_WARNING: {
-    color: '#f97316',
-    fillColor: '#f97316',
+    color: '#f59e0b',
+    fillColor: '#f59e0b',
     label: 'Special Marine Warning',
-    badgeBg: 'bg-orange-950/90',
-    badgeText: 'text-orange-400',
-    badgeBorder: 'border-orange-600',
-  },
-  TROPICAL_CYCLONE_WARNING: {
-    color: '#ec4899',
-    fillColor: '#ec4899',
-    label: 'Tropical Cyclone Warning',
-    badgeBg: 'bg-pink-950/90',
-    badgeText: 'text-pink-400',
-    badgeBorder: 'border-pink-600',
-  },
-  EXTREME_WIND_WARNING: {
-    color: '#d946ef',
-    fillColor: '#d946ef',
-    label: 'Extreme Wind Warning',
-    badgeBg: 'bg-fuchsia-950/90',
-    badgeText: 'text-fuchsia-400',
-    badgeBorder: 'border-fuchsia-600',
+    shortLabel: 'SMW',
+    badgeBg: 'bg-amber-950/90',
+    badgeText: 'text-amber-300',
+    badgeBorder: 'border-amber-500',
   },
 };
+
+// Official NWS Hazard Map colors per Tropical Cyclone product (weather.gov/help-map)
+export function getTropicalProductColor(eventName: string): string {
+  const lower = eventName.trim().toLowerCase();
+  if (lower.includes('hurricane warning')) return '#dc143c'; // Crimson
+  if (lower.includes('hurricane watch')) return '#ff00ff'; // Magenta
+  if (lower.includes('hurricane force wind warning')) return '#cd5c5c'; // Indian Red
+  if (lower.includes('hurricane force wind watch')) return '#9932cc'; // Dark Orchid
+  if (lower.includes('tropical storm warning')) return '#b22222'; // Firebrick
+  if (lower.includes('tropical storm watch')) return '#f08080'; // Light Coral
+  if (lower.includes('storm surge warning')) return '#b524f7'; // Violet Purple
+  if (lower.includes('storm surge watch')) return '#db7ff7'; // Lavender
+  if (lower.includes('typhoon warning')) return '#dc143c';
+  if (lower.includes('typhoon watch')) return '#ff00ff';
+  return '#ec4899';
+}
 
 /**
  * Strict classifier for qualifying active weather warnings.
@@ -171,35 +194,92 @@ export async function fetchActiveAlertsCount(): Promise<number> {
   }
 }
 
+let cachedEtag: string | null = null;
+let cachedLastModified: string | null = null;
+let cachedWarnings: WeatherWarning[] | null = null;
+
+function pruneExpiredWarnings(list: WeatherWarning[], now = new Date()): WeatherWarning[] {
+  return list.filter((w) => {
+    if (w.expires) {
+      const exp = new Date(w.expires);
+      if (!isNaN(exp.getTime()) && exp <= now) return false;
+    }
+    if (w.ends) {
+      const end = new Date(w.ends);
+      if (!isNaN(end.getTime()) && end <= now) return false;
+    }
+    return true;
+  });
+}
+
+function isUsablePolygonGeometry(geom: any): geom is GeoJSON.Polygon | GeoJSON.MultiPolygon {
+  if (!geom || typeof geom !== 'object') return false;
+  if (geom.type === 'Polygon') {
+    return Array.isArray(geom.coordinates) && Array.isArray(geom.coordinates[0]) && geom.coordinates[0].length >= 3;
+  }
+  if (geom.type === 'MultiPolygon') {
+    return (
+      Array.isArray(geom.coordinates) &&
+      geom.coordinates.some((poly: any) => Array.isArray(poly) && Array.isArray(poly[0]) && poly[0].length >= 3)
+    );
+  }
+  return false;
+}
+
 /**
- * Fetch and filter active weather warnings from NWS API.
+ * Fetch and filter active weather warnings from NWS API with ETag / Last-Modified caching
+ * and structured error reporting so transient failures never erase valid active warnings.
  */
-export async function fetchActiveWarnings(): Promise<WeatherWarning[]> {
+export async function fetchActiveWarningsResult(): Promise<WarningsFetchResult> {
+  const fetchedAt = Date.now();
   try {
-    const res = await fetch(NWS_ALERTS_ENDPOINT, {
-      headers: {
-        'Accept': 'application/geo+json',
-        'User-Agent': 'CameraDashboard/1.5 (contact@cameradashboard.app)',
-      },
-    });
+    const headers: Record<string, string> = {
+      'Accept': 'application/geo+json',
+      'User-Agent': 'CameraDashboard/1.7 (contact@cameradashboard.app)',
+    };
+    if (cachedEtag) {
+      headers['If-None-Match'] = cachedEtag;
+    } else if (cachedLastModified) {
+      headers['If-Modified-Since'] = cachedLastModified;
+    }
+
+    const res = await fetch(NWS_ALERTS_ENDPOINT, { headers });
+
+    if (res.status === 304 && cachedWarnings) {
+      const fresh = pruneExpiredWarnings(cachedWarnings);
+      cachedWarnings = fresh;
+      return { status: 'not_modified', warnings: fresh, fetchedAt };
+    }
 
     if (!res.ok) {
-      console.warn(`NWS alerts endpoint returned status ${res.status}`);
-      return [];
+      const msg = `NWS API returned HTTP ${res.status}`;
+      console.warn(msg);
+      return { status: 'error', warnings: null, errorMessage: msg, fetchedAt };
     }
+
+    const etag = res.headers.get('ETag');
+    const lastMod = res.headers.get('Last-Modified');
+    if (etag) cachedEtag = etag;
+    if (lastMod) cachedLastModified = lastMod;
 
     const data = await res.json();
     if (!data || !Array.isArray(data.features)) {
-      console.warn('NWS alerts response missing features array', data);
-      return [];
+      const msg = 'NWS alerts response missing features array';
+      console.warn(msg, data);
+      return { status: 'error', warnings: null, errorMessage: msg, fetchedAt };
     }
 
     const now = new Date();
+    const seenIds = new Set<string>();
     const results: WeatherWarning[] = [];
 
     for (const feature of data.features) {
       const props = feature.properties;
       if (!props || !props.event) continue;
+
+      // Skip test/exercise/draft or cancelled alerts
+      if (props.status && String(props.status).toLowerCase() !== 'actual') continue;
+      if (props.messageType && String(props.messageType).toLowerCase() === 'cancel') continue;
 
       // Strict qualification check
       const category = classifyWarningEvent(props.event);
@@ -215,11 +295,27 @@ export async function fetchActiveWarnings(): Promise<WeatherWarning[]> {
         if (!isNaN(endDate.getTime()) && endDate <= now) continue;
       }
 
+      const id = String(feature.id || props.id || `${props.event}-${props.sent || results.length}`);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
       const styles = WARNING_STYLES[category];
-      const geo = feature.geometry && (feature.geometry.type === 'Polygon' || feature.geometry.type === 'MultiPolygon') ? feature.geometry : null;
+      const eventColor =
+        category === 'TROPICAL_CYCLONE_WARNING'
+          ? getTropicalProductColor(props.event)
+          : styles.color;
+
+      let geo: GeoJSON.Polygon | GeoJSON.MultiPolygon | null = null;
+      if (feature.geometry) {
+        if (isUsablePolygonGeometry(feature.geometry)) {
+          geo = feature.geometry;
+        } else {
+          console.warn(`Alert ${id} (${props.event}) has unusable geometry:`, feature.geometry?.type);
+        }
+      }
 
       results.push({
-        id: feature.id || props.id || `alert-${Math.random()}`,
+        id,
         event: props.event,
         category,
         headline: props.headline,
@@ -234,17 +330,26 @@ export async function fetchActiveWarnings(): Promise<WeatherWarning[]> {
         expires: props.expires,
         ends: props.ends,
         geometry: geo,
-        color: styles.color,
-        fillColor: styles.fillColor,
+        color: eventColor,
+        fillColor: eventColor,
       });
     }
 
-    console.log(`Successfully parsed ${results.length} qualifying NWS warnings from ${data.features.length} total active alerts.`);
-    return results;
+    cachedWarnings = results;
+    return { status: 'ok', warnings: results, fetchedAt };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error reaching NWS API';
     console.error('Error fetching NWS active warnings', err);
-    return [];
+    return { status: 'error', warnings: null, errorMessage: msg, fetchedAt };
   }
+}
+
+/**
+ * Legacy helper returning active warnings array (returns cached warnings if a refresh fails).
+ */
+export async function fetchActiveWarnings(): Promise<WeatherWarning[]> {
+  const result = await fetchActiveWarningsResult();
+  return result.warnings ?? cachedWarnings ?? [];
 }
 
 /**
@@ -436,4 +541,106 @@ export function findNearbyCamerasForWarning(
   });
 
   return matches;
+}
+
+export interface WarningBounds {
+  minLng: number;
+  minLat: number;
+  maxLng: number;
+  maxLat: number;
+}
+
+/**
+ * Computes [minLng, minLat, maxLng, maxLat] bounding box for a warning geometry.
+ */
+export function getWarningGeometryBounds(
+  geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon | null
+): WarningBounds | null {
+  if (!geometry) return null;
+  let minLng = Infinity;
+  let minLat = Infinity;
+  let maxLng = -Infinity;
+  let maxLat = -Infinity;
+
+  const scanRing = (ring: number[][]) => {
+    for (const pt of ring) {
+      if (pt.length < 2) continue;
+      const [lng, lat] = pt;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    }
+  };
+
+  if (geometry.type === 'Polygon') {
+    for (const ring of geometry.coordinates) scanRing(ring as number[][]);
+  } else if (geometry.type === 'MultiPolygon') {
+    for (const poly of geometry.coordinates) {
+      for (const ring of poly) scanRing(ring as number[][]);
+    }
+  }
+
+  if (minLng === Infinity) return null;
+  return { minLng, minLat, maxLng, maxLat };
+}
+
+/**
+ * Fast bounding-box pre-filtered lookup of all camera IDs inside or within thresholdMiles of any active warning.
+ * Runs cleanly over 42,000+ cameras in a few milliseconds.
+ */
+export function findCameraIdsNearAnyWarning(
+  warnings: WeatherWarning[],
+  cameras: CameraData[],
+  thresholdMiles = 25
+): Set<string> {
+  const matchedIds = new Set<string>();
+  const polyWarnings: {
+    warning: WeatherWarning;
+    geom: GeoJSON.Polygon | GeoJSON.MultiPolygon;
+    minLng: number;
+    minLat: number;
+    maxLng: number;
+    maxLat: number;
+  }[] = [];
+
+  // 25 miles is ~0.36 deg lat; pad generously by 0.55 deg lng/lat for bbox prefilter
+  const padLat = thresholdMiles / 69.0 + 0.05;
+  const padLng = thresholdMiles / 45.0 + 0.05;
+
+  for (const w of warnings) {
+    if (!w.geometry) continue;
+    const bounds = getWarningGeometryBounds(w.geometry);
+    if (!bounds) continue;
+    polyWarnings.push({
+      warning: w,
+      geom: w.geometry,
+      minLng: bounds.minLng - padLng,
+      minLat: bounds.minLat - padLat,
+      maxLng: bounds.maxLng + padLng,
+      maxLat: bounds.maxLat + padLat,
+    });
+  }
+
+  if (polyWarnings.length === 0) return matchedIds;
+
+  for (const cam of cameras) {
+    if (!isValidCameraCoordinates(cam.coordinates)) continue;
+    const [lng, lat] = cam.coordinates;
+
+    for (const pw of polyWarnings) {
+      if (lng < pw.minLng || lng > pw.maxLng || lat < pw.minLat || lat > pw.maxLat) {
+        continue;
+      }
+      if (
+        isPointInPolygonGeometry([lng, lat], pw.geom) ||
+        getDistanceToPolygonMiles([lng, lat], pw.geom) <= thresholdMiles
+      ) {
+        matchedIds.add(cam.id);
+        break;
+      }
+    }
+  }
+
+  return matchedIds;
 }
